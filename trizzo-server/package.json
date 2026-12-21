@@ -1,0 +1,9 @@
+{
+  "name": "trizzo-server",
+  "version": "1.0.0",
+  "description": "Server delle stanze di TRizzo: crea le stanze con codice e passa i messaggi tra i due giocatori",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "ws": "^8.18.0" }
+}
