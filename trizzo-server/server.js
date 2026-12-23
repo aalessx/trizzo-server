@@ -235,12 +235,16 @@ const UP_URL = process.env.UPSTASH_REDIS_REST_URL;
 const UP_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
 const memBoard = new Map();   // senza database: "skin|nick" -> voce
 
+// Comandi a Upstash (tutti gli argomenti come testo); se qualcosa va storto lo scrive nel log di Render
 async function redis(cmds) {
-  const r = await fetch(UP_URL + '/pipeline', {
-    method: 'POST', headers: { Authorization: 'Bearer ' + UP_TOKEN, 'Content-Type': 'application/json' },
-    body: JSON.stringify(cmds),
+  const body = JSON.stringify(cmds.map(c => c.map(String)));
+  const r = await fetch(UP_URL.replace(/\/+$/, '') + '/pipeline', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + UP_TOKEN, 'Content-Type': 'application/json' }, body,
   });
-  return (await r.json()).map(x => x.result);
+  const data = await r.json();
+  if (!Array.isArray(data)) { console.error('Upstash:', JSON.stringify(data)); throw new Error('upstash'); }
+  for (const x of data) if (x && x.error) { console.error('Upstash:', x.error); throw new Error('upstash'); }
+  return data.map(x => x.result);
 }
 
 // Salva un torneo: per ogni nome e personaggio resta il tempo migliore
@@ -255,6 +259,7 @@ async function boardAdd(e) {
     else if (entry.coach && !old.coach) old.coach = true;
     return;
   }
+  console.log('classifica: nuovo torneo', key, entry.frames);
   const [old] = await redis([['HGET', 'trizzo:lb', key]]);
   const prev = old ? JSON.parse(old) : null;
   if (prev && prev.frames <= entry.frames) {
@@ -269,10 +274,9 @@ async function boardTop(skin) {
   let list;
   if (!UP_URL) list = [...memBoard.values()];
   else {
-    const [keys] = await redis([['ZRANGE', 'trizzo:lbz', 0, 499]]);
-    if (!keys || !keys.length) return [];
-    const [vals] = await redis([['HMGET', 'trizzo:lb', ...keys]]);
-    list = vals.filter(Boolean).map(v => JSON.parse(v));
+    // tutte le voci salvate (anche quelle dei tornei inviati prima della correzione)
+    const [vals] = await redis([['HVALS', 'trizzo:lb']]);
+    list = (vals || []).map(v => { try { return JSON.parse(v); } catch { return null; } }).filter(Boolean);
   }
   if (skin) list = list.filter(e => e.skin === skin);
   list.sort((a, b) => a.frames - b.frames);
@@ -294,11 +298,12 @@ const server = http.createServer(async (req, res) => {
       req.on('data', c => { body += c; if (body.length > 2000) req.destroy(); });
       req.on('end', async () => {
         try { await boardAdd(JSON.parse(body)); res.writeHead(200); res.end('ok'); }
-        catch { res.writeHead(400); res.end('no'); }
+        catch (err) { console.error('classifica (salvataggio):', err.message); res.writeHead(500); res.end('no'); }
       });
       return;
     }
   } catch (err) {
+    console.error('classifica (lettura):', err.message);
     res.writeHead(500); res.end('errore'); return;
   }
   res.writeHead(200, { 'Content-Type': 'text/plain' });
