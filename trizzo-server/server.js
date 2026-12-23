@@ -12,7 +12,8 @@
 //   i due che combattono giocano, gli altri guardano. Gli input passano a tutta la stanza.
 // - "tresult": chi ha combattuto dice chi ha vinto; "tback": sono tornato al tabellone
 //
-// CLASSIFICA ONLINE dei tornei in singolo (GET /classifica?skin=..., POST /classifica).
+// STATISTICHE dei giocatori: POST /registra, POST /profilo, GET /classifica?cat=..., GET /giocatore?pid=...
+// Le statistiche online valgono solo se due giochi della stessa stanza raccontano lo stesso incontro.
 // Se ci sono UPSTASH_REDIS_REST_URL e UPSTASH_REDIS_REST_TOKEN la salva lì (resta per sempre),
 // altrimenti la tiene in memoria (si azzera quando il server si riavvia).
 const http = require('http');
@@ -73,9 +74,11 @@ function tSendAll(room, obj, except) {
   for (const p of room.players) if (p.ws && p.ws !== except) send(p.ws, obj);
 }
 function tAdd(room, ws, msg) {
-  room.players.push({ ws, nick: cleanNick(msg.nick), skin: cleanSkin(msg.skin), mitts: !!msg.mitts, cpu: false, here: true });
+  const pl = { ws, nick: cleanNick(msg.nick), skin: cleanSkin(msg.skin), mitts: !!msg.mitts, cpu: false, here: true, pid: null };
+  room.players.push(pl);
   ws.room = room.code;
   tBroadcast(room);
+  pidOf(msg.secret).then(pid => { pl.pid = pid; }).catch(() => {});
 }
 function tHumans(room) { return room.players.filter(p => p.ws && !p.cpu); }
 
@@ -121,6 +124,7 @@ function shuffle(a) {
 }
 
 function tStart(room) {
+  room.humansAtStart = room.players.length;
   // posti vuoti: CPU con i personaggi che nessuno usa (prima quelli liberi)
   const used = new Set(room.players.map(p => p.skin));
   const free = shuffle(SKINS.filter(s => !used.has(s)));
@@ -163,6 +167,8 @@ function tNext(room) {
       continue;
     }
     room.fid += 1;
+    room.fights = room.fights || {};
+    room.fights[room.fid] = [a.cpu ? null : a.pid, b.cpu ? null : b.pid];
     tBroadcast(room);
     const side = (p) => ({ nick: p.nick, skin: p.skin, mitts: p.mitts, cpu: p.cpu });
     tSendAll(room, { t: 'tfight', fid: room.fid, a: mt[0], b: mt[1], sides: [side(a), side(b)],
@@ -181,6 +187,11 @@ function tSetWinner(room, w, silent) {
   } else {
     room.phase = 'champion';
     tBroadcast(room);
+    // la cintura: conta solo se nel torneo c'erano almeno due giocatori veri
+    const champ = room.players[w];
+    if (champ && champ.pid && !champ.cpu && (room.humansAtStart || 0) >= 2) {
+      loadPlayer(champ.pid).then(p => { if (p) { p.belts += 1; return savePlayer(p); } }).catch(e => console.error('cintura:', e.message));
+    }
     return;
   }
   if (silent) return;
@@ -203,6 +214,7 @@ function tMessage(room, ws, msg) {
   if (i < 0) return;
   switch (msg.t) {
     case 'tprofile':
+      if (msg.secret) pidOf(msg.secret).then(pid => { room.players[i].pid = pid; }).catch(() => {});
       room.players[i].nick = cleanNick(msg.nick);
       room.players[i].skin = cleanSkin(msg.skin);
       room.players[i].mitts = !!msg.mitts;
@@ -220,6 +232,13 @@ function tMessage(room, ws, msg) {
       if (room.waiting) { room.waiting.delete(i); }
       return;
     }
+    case 'stat': {
+      // statistiche dell'incontro raccontate da chi l'ha giocato o guardato
+      const seats = room.fights && room.fights[Number(msg.g)];
+      const me = room.players[i];
+      if (seats && me.pid) report(room.code + '|f' + Number(msg.g), seats, me.pid, msg.sides).catch(e => console.error('statistiche:', e.message));
+      return;
+    }
     case 'tback':
       if (room.waiting) { room.waiting.delete(i); tMaybeNext(room); }
       return;
@@ -229,11 +248,10 @@ function tMessage(room, ws, msg) {
 }
 
 // ---------------------------------------------------------------------------------------
-// CLASSIFICA ONLINE dei tornei in singolo
+// DATABASE (Upstash) e CLASSIFICA
 // ---------------------------------------------------------------------------------------
 const UP_URL = process.env.UPSTASH_REDIS_REST_URL;
 const UP_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
-const memBoard = new Map();   // senza database: "skin|nick" -> voce
 
 // Comandi a Upstash (tutti gli argomenti come testo); se qualcosa va storto lo scrive nel log di Render
 async function redis(cmds) {
@@ -247,40 +265,183 @@ async function redis(cmds) {
   return data.map(x => x.result);
 }
 
-// Salva un torneo: per ogni nome e personaggio resta il tempo migliore
-async function boardAdd(e) {
-  const entry = { nick: cleanNick(e.nick), skin: cleanSkin(e.skin), frames: Math.max(1, Math.floor(Number(e.frames) || 0)),
-    perfects: Math.max(0, Math.floor(Number(e.perfects) || 0)), coach: !!e.coach };
-  if (entry.frames < 60 * 30) return;    // meno di 30 secondi: impossibile
-  const key = entry.skin + '|' + entry.nick;
-  if (!UP_URL) {
-    const old = memBoard.get(key);
-    if (!old || entry.frames < old.frames) memBoard.set(key, entry);
-    else if (entry.coach && !old.coach) old.coach = true;
-    return;
-  }
-  console.log('classifica: nuovo torneo', key, entry.frames);
-  const [old] = await redis([['HGET', 'trizzo:lb', key]]);
-  const prev = old ? JSON.parse(old) : null;
-  if (prev && prev.frames <= entry.frames) {
-    if (entry.coach && !prev.coach) { prev.coach = true; await redis([['HSET', 'trizzo:lb', key, JSON.stringify(prev)]]); }
-    return;
-  }
-  if (prev && prev.coach) entry.coach = true;
-  await redis([['HSET', 'trizzo:lb', key, JSON.stringify(entry)], ['ZADD', 'trizzo:lbz', entry.frames, key]]);
+// ---------------------------------------------------------------------------------------
+// GIOCATORI E STATISTICHE
+// Ogni gioco ha una chiave segreta (creata al primo avvio, mai mostrata): il server le associa
+// un codice pubblico (pid) e il nickname. Le statistiche online le conta il server: un incontro
+// vale solo se almeno due giochi diversi, collegati alla stessa stanza, lo raccontano uguale.
+// ---------------------------------------------------------------------------------------
+const crypto = require('crypto');
+const mem = { p: new Map(), s: new Map(), n: new Map() };  // senza database
+const PAIR_LIMIT = 10;                                     // incontri al giorno che contano tra gli stessi due
+const pairCount = new Map();                               // "giorno|pidA|pidB" -> quanti
+
+function hashSecret(sec) { return crypto.createHash('sha256').update('trizzo|' + sec).digest('hex'); }
+function cleanSecret(sec) { const s = String(sec || ''); return /^[a-f0-9]{32,64}$/.test(s) ? s : ''; }
+
+async function dbGet(map, key) {
+  if (!UP_URL) return mem[map].get(key) || null;
+  const [v] = await redis([['HGET', 'trizzo:' + map, key]]);
+  return v || null;
+}
+async function dbSet(map, key, val) {
+  if (!UP_URL) { mem[map].set(key, val); return; }
+  await redis([['HSET', 'trizzo:' + map, key, val]]);
+}
+async function dbDel(map, key) {
+  if (!UP_URL) { mem[map].delete(key); return; }
+  await redis([['HDEL', 'trizzo:' + map, key]]);
+}
+async function dbAll(map) {
+  if (!UP_URL) return [...mem[map].values()];
+  const [vals] = await redis([['HVALS', 'trizzo:' + map]]);
+  return vals || [];
 }
 
-async function boardTop(skin) {
-  let list;
-  if (!UP_URL) list = [...memBoard.values()];
-  else {
-    // tutte le voci salvate (anche quelle dei tornei inviati prima della correzione)
-    const [vals] = await redis([['HVALS', 'trizzo:lb']]);
-    list = (vals || []).map(v => { try { return JSON.parse(v); } catch { return null; } }).filter(Boolean);
+function newPlayer(pid, nick) {
+  return { pid, nick, matches: 0, wins: 0, kos: 0, perfects: 0, supers: 0, breaks: 0, thrown: 0,
+    landed: [0, 0, 0, 0], skins: {}, streak: 0, best_streak: 0, belts: 0, self: {} };
+}
+async function loadPlayer(pid) { const v = await dbGet('p', pid); return v ? JSON.parse(v) : null; }
+async function savePlayer(p) { await dbSet('p', p.pid, JSON.stringify(p)); }
+
+// Registra (o ritrova) il giocatore con la sua chiave segreta; prova a tenere il nickname
+async function register(secret, nick) {
+  const h = hashSecret(secret);
+  let pid = await dbGet('s', h);
+  let p = pid ? await loadPlayer(pid) : null;
+  if (!p) {
+    pid = crypto.randomBytes(6).toString('hex');
+    p = newPlayer(pid, '');
+    await dbSet('s', h, pid);
   }
-  if (skin) list = list.filter(e => e.skin === skin);
-  list.sort((a, b) => a.frames - b.frames);
-  return list.slice(0, 50);
+  let nickOk = true;
+  const want = cleanNick(nick);
+  if (want && want !== p.nick) {
+    const owner = await dbGet('n', want);
+    if (owner && owner !== pid) nickOk = false;          // nome di un altro giocatore
+    else {
+      if (p.nick) await dbDel('n', p.nick);
+      await dbSet('n', want, pid);
+      p.nick = want;
+    }
+  }
+  if (!p.nick) p.nick = 'GIOCATORE ' + pid.slice(0, 4).toUpperCase();
+  await savePlayer(p);
+  return { pid, nick: p.nick, nick_ok: nickOk };
+}
+async function pidOf(secret) {
+  const s = cleanSecret(secret);
+  return s ? await dbGet('s', hashSecret(s)) : null;
+}
+
+// Un incontro verificato: si aggiornano le statistiche dei giocatori veri (le CPU non contano)
+const N = (v, max) => Math.max(0, Math.min(max, Math.floor(Number(v) || 0)));
+function validSide(d) {
+  return d && typeof d === 'object' && N(d.ko, 1) <= 1 && N(d.thrown, 5000) >= N(d.landed_total, 5000);
+}
+async function commitMatch(pids, sides) {
+  const day = new Date().toISOString().slice(0, 10);
+  if (pids[0] && pids[1]) {
+    const k = day + '|' + [pids[0], pids[1]].sort().join('|');
+    const n = (pairCount.get(k) || 0) + 1;
+    pairCount.set(k, n);
+    if (n > PAIR_LIMIT) { console.log('statistiche: limite giornaliero per', k); return; }
+  }
+  for (let i = 0; i < 2; i++) {
+    if (!pids[i]) continue;
+    const p = await loadPlayer(pids[i]);
+    if (!p) continue;
+    const d = sides[i];
+    const win = !!d.win;
+    p.matches += 1;
+    if (win) { p.wins += 1; p.streak += 1; p.best_streak = Math.max(p.best_streak, p.streak); } else p.streak = 0;
+    p.kos += N(d.ko, 1);
+    p.perfects += N(d.perfects, 200);
+    p.supers += N(d.supers, 50);
+    p.breaks += N(d.breaks, 30);
+    p.thrown += N(d.thrown, 3000);
+    for (let k = 1; k <= 3; k++) p.landed[k] += N((d.landed || [])[k], 3000);
+    const sk = cleanSkin(d.skin);
+    p.skins[sk] = (p.skins[sk] || 0) + 1;
+    await savePlayer(p);
+  }
+}
+
+// Racconti in attesa: chiave dell'incontro -> { pids, reports: Map(pidReporter -> testo) }
+const pending = new Map();
+async function report(key, pids, reporter, sides) {
+  if (!Array.isArray(sides) || sides.length !== 2 || !validSide(sides[0]) || !validSide(sides[1])) return;
+  if (sides[0].win && sides[1].win) return;
+  const text = JSON.stringify(sides.map(d => [!!d.win, N(d.ko, 1), N(d.perfects, 200), N(d.supers, 50), N(d.breaks, 30),
+    N(d.thrown, 3000), [0, 1, 2, 3].map(k => N((d.landed || [])[k], 3000)), cleanSkin(d.skin)]));
+  let e = pending.get(key);
+  if (!e) { e = { pids, reports: new Map(), done: false, at: Date.now() }; pending.set(key, e); }
+  if (e.done) return;
+  e.reports.set(reporter, text);
+  // due giochi diversi che raccontano lo stesso incontro: vale
+  const counts = new Map();
+  for (const t of e.reports.values()) counts.set(t, (counts.get(t) || 0) + 1);
+  for (const [t, c] of counts) {
+    if (c >= 2) {
+      e.done = true;
+      const parsed = JSON.parse(t).map(a => ({ win: a[0], ko: a[1], perfects: a[2], supers: a[3], breaks: a[4], thrown: a[5], landed: a[6], skin: a[7] }));
+      await commitMatch(e.pids, parsed);
+      console.log('statistiche: incontro verificato', key);
+      return;
+    }
+  }
+}
+setInterval(() => { const now = Date.now(); for (const [k, e] of pending) if (now - e.at > 3600000) pending.delete(k); }, 600000);
+
+// Statistiche dichiarate dal gioco (non vanno in classifica): tornei in singolo, boss, Coach, tempo di gioco
+async function updateSelf(secret, d) {
+  const pid = await pidOf(secret);
+  if (!pid) return;
+  const p = await loadPlayer(pid);
+  if (!p) return;
+  p.self = { tourneys: N(d.tourneys, 100000), bosses: N(d.bosses, 8), coach: !!d.coach, best: N(d.best, 1e9),
+    playtime: N(d.playtime, 1e9) };
+  await savePlayer(p);
+}
+
+function fav(p) {
+  let best = 'stan', n = -1;
+  for (const k in p.skins) if (p.skins[k] > n) { n = p.skins[k]; best = k; }
+  return best;
+}
+function cardOf(p) {
+  const landedTot = p.landed[1] + p.landed[2] + p.landed[3];
+  let fp = 0;
+  for (let k = 1; k <= 3; k++) if (p.landed[k] > (p.landed[fp] || 0)) fp = k;
+  return { pid: p.pid, nick: p.nick, skin: fav(p), matches: p.matches, wins: p.wins,
+    winrate: p.matches ? Math.round(p.wins * 100 / p.matches) : 0, belts: p.belts, streak: p.best_streak,
+    kos: p.kos, perfects: p.perfects, supers: p.supers, breaks: p.breaks,
+    accuracy: p.thrown ? Math.round(landedTot * 100 / p.thrown) : 0, fav_punch: fp,
+    tourneys: p.self.tourneys || 0, bosses: p.self.bosses || 0, coach: !!p.self.coach, best: p.self.best || 0,
+    playtime: p.self.playtime || 0 };
+}
+const CATS = ['belts', 'wins', 'winrate', 'streak', 'kos', 'perfects', 'supers', 'breaks', 'accuracy'];
+async function boardTop(cat) {
+  if (!CATS.includes(cat)) cat = 'belts';
+  const list = (await dbAll('p')).map(v => { try { return cardOf(JSON.parse(v)); } catch { return null; } })
+    .filter(c => c && (c.matches > 0 || c.belts > 0))
+    .filter(c => cat !== 'winrate' || c.matches >= 5)          // percentuali solo con abbastanza incontri
+    .filter(c => cat !== 'accuracy' || c.matches >= 5);
+  list.sort((a, b) => b[cat] - a[cat] || b.matches - a.matches);
+  return list.slice(0, 50).map(c => ({ pid: c.pid, nick: c.nick, skin: c.skin, value: c[cat] }));
+}
+
+function readBody(req, max = 4000) {
+  return new Promise((ok, ko) => {
+    let body = '';
+    req.on('data', c => { body += c; if (body.length > max) { req.destroy(); ko(new Error('troppo')); } });
+    req.on('end', () => { try { ok(JSON.parse(body)); } catch (e) { ko(e); } });
+  });
+}
+function sendJson(res, obj, code = 200) {
+  res.writeHead(code, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(obj));
 }
 
 // pagina semplice: serve anche a "svegliare" il server gratuito di Render; e la classifica
@@ -288,28 +449,35 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try {
     if (url.pathname === '/classifica' && req.method === 'GET') {
-      const list = await boardTop(cleanSkinOrAll(url.searchParams.get('skin')));
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(list));
+      sendJson(res, await boardTop(String(url.searchParams.get('cat') || 'belts')));
       return;
     }
-    if (url.pathname === '/classifica' && req.method === 'POST') {
-      let body = '';
-      req.on('data', c => { body += c; if (body.length > 2000) req.destroy(); });
-      req.on('end', async () => {
-        try { await boardAdd(JSON.parse(body)); res.writeHead(200); res.end('ok'); }
-        catch (err) { console.error('classifica (salvataggio):', err.message); res.writeHead(500); res.end('no'); }
-      });
+    if (url.pathname === '/giocatore' && req.method === 'GET') {
+      const p = await loadPlayer(String(url.searchParams.get('pid') || ''));
+      if (!p) { sendJson(res, { error: 'nessuno' }, 404); return; }
+      sendJson(res, cardOf(p));
+      return;
+    }
+    if (url.pathname === '/registra' && req.method === 'POST') {
+      const d = await readBody(req);
+      const sec = cleanSecret(d.secret);
+      if (!sec) { sendJson(res, { error: 'chiave' }, 400); return; }
+      sendJson(res, await register(sec, d.nick));
+      return;
+    }
+    if (url.pathname === '/profilo' && req.method === 'POST') {
+      const d = await readBody(req);
+      await updateSelf(d.secret, d);
+      sendJson(res, { ok: true });
       return;
     }
   } catch (err) {
-    console.error('classifica (lettura):', err.message);
+    console.error('richiesta:', url.pathname, err.message);
     res.writeHead(500); res.end('errore'); return;
   }
   res.writeHead(200, { 'Content-Type': 'text/plain' });
   res.end(`TRizzo server ok - stanze aperte: ${rooms.size} - classifica: ${UP_URL ? 'database' : 'in memoria'}\n`);
 });
-function cleanSkinOrAll(s) { return SKINS.includes(s) ? s : ''; }
 
 const wss = new WebSocketServer({ server });
 
@@ -322,6 +490,10 @@ wss.on('connection', (ws) => {
     let msg;
     try { msg = JSON.parse(data.toString()); } catch { return; }
     if (msg.t === 'ping') { send(ws, { t: 'pong' }); return; }
+    if (msg.secret && !ws.pidAsked) {
+      ws.pidAsked = true;
+      pidOf(msg.secret).then(pid => { ws.pid = pid; }).catch(() => {});
+    }
     if (msg.t === 'create') {
       leave(ws);
       const code = newCode();
@@ -361,6 +533,17 @@ wss.on('connection', (ws) => {
     const room = ws.room && rooms.get(ws.room);
     if (!room) return;
     if (room.kind === 'tourney') { tMessage(room, ws, msg); return; }
+    if (msg.t === 'stat') {
+      // incontro 1 contro 1 finito: i due giochi raccontano le statistiche, il server le confronta
+      if (room.players.length === 2 && ws.pid) {
+        const pids = room.players.map(p => p.pid || null);
+        if (pids[0] && pids[1] && pids[0] !== pids[1]) {
+          if (!room.id) room.id = crypto.randomBytes(4).toString('hex');
+          report(room.id + '|' + Number(msg.g), pids, ws.pid, msg.sides).catch(e => console.error('statistiche:', e.message));
+        }
+      }
+      return;
+    }
     // messaggi di gioco: all'altro giocatore della stanza
     for (const p of room.players) if (p !== ws) send(p, msg);
   });
